@@ -141,6 +141,11 @@ def _render_board(rec, state, league, top):
     roster_txt = " ".join(f"{p}:{c}" for p, c in sorted(counts.items())) or "empty"
     console.rule(f"Pick #{state.pick_no}  ·  my roster: {roster_txt}  ·  "
                  f"{len(state.drafted_ids)} drafted")
+    if not state.roster_known:
+        console.print("[bold yellow]⚠ Your team is unknown — pass --slot or "
+                      "--user-id/--username. Without it, need-based advice is OFF "
+                      "and the board is raw best-available (it may keep suggesting "
+                      "the same position, e.g. QBs).[/bold yellow]")
 
     table = Table(title="Best available (VORP × need × availability)")
     for c in ["#", "Player", "Pos", "Team", "Proj PPG", "VORP", "Score", "Why"]:
@@ -167,34 +172,46 @@ def cmd_draft(args):
     nfl = NflData(cache)
     sync = SleeperDraftSync(sleeper, nfl)
 
+    # Resolve who "I" am so the assistant can track my roster and needs.
+    my_user_id = args.user_id
+    if my_user_id is None and args.username:
+        try:
+            my_user_id = str(sleeper.user(args.username).get("user_id"))
+            console.print(f"[dim]Resolved '{args.username}' -> user_id {my_user_id}[/dim]")
+        except Exception:
+            console.print(f"[yellow]Could not resolve username '{args.username}'.[/yellow]")
+
     my_slot = args.slot
-    if my_slot is None and args.user_id:
+    if my_slot is None and my_user_id:
         draft_meta = sleeper.draft(args.draft_id, live=True)
-        my_slot = SleeperDraftSync.infer_slot(draft_meta, args.user_id)
+        my_slot = SleeperDraftSync.infer_slot(draft_meta, my_user_id)
         if my_slot:
             console.print(f"[dim]Resolved your draft slot: {my_slot}[/dim]")
 
-    def refresh():
-        state = sync.pull_state(args.draft_id, league, my_slot=my_slot)
-        rec = assistant.recommend(state)
-        _render_board(rec, state, league, args.top)
-        return state
+    if my_slot is None and my_user_id is None:
+        console.print("[bold yellow]No --slot / --user-id / --username given: "
+                      "the assistant cannot track your roster, so recommendations "
+                      "will be raw best-available.[/bold yellow]")
+
+    def pull():
+        return sync.pull_state(args.draft_id, league, my_slot=my_slot,
+                               my_user_id=my_user_id)
 
     if args.watch:
         console.print("[dim]Watching draft — Ctrl+C to stop.[/dim]")
         last = -1
         try:
             while True:
-                state = sync.pull_state(args.draft_id, league, my_slot=my_slot)
+                state = pull()
                 if len(state.drafted_ids) != last:
                     last = len(state.drafted_ids)
-                    rec = assistant.recommend(state)
-                    _render_board(rec, state, league, args.top)
+                    _render_board(assistant.recommend(state), state, league, args.top)
                 time.sleep(args.interval)
         except KeyboardInterrupt:
             console.print("\n[dim]Stopped.[/dim]")
     else:
-        refresh()
+        state = pull()
+        _render_board(assistant.recommend(state), state, league, args.top)
 
 
 # --------------------------------------------------------------------------
@@ -229,7 +246,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_league_args(pd_)
     pd_.add_argument("--draft-id", required=True, help="Sleeper draft id")
     pd_.add_argument("--slot", type=int, help="your draft slot (1..N)")
-    pd_.add_argument("--user-id", help="your Sleeper user id (to infer slot)")
+    pd_.add_argument("--user-id", help="your Sleeper user id (tracks your roster)")
+    pd_.add_argument("--username", help="your Sleeper username (resolved to user id)")
     pd_.add_argument("--top", type=int, default=12)
     pd_.add_argument("--watch", action="store_true", help="poll for live updates")
     pd_.add_argument("--interval", type=float, default=5.0)

@@ -60,3 +60,9 @@ class SleeperClient:
 
     def user_drafts(self, user_id: str, season: str, sport: str = "nfl") -> List[dict]:
         return self._get(f"user/{user_id}/drafts/{sport}/{season}")
+
+    def user(self, username_or_id: str) -> dict:
+        """Resolve a Sleeper username (or id) to a user object with ``user_id``."""
+        return self.cache.json(f"sleeper_user_{username_or_id}",
+                               lambda: self._get(f"user/{username_or_id}"),
+                               max_age=24 * 3600)

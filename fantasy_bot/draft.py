@@ -32,6 +32,7 @@ class DraftState:
     drafted_ids: Set[str] = field(default_factory=set)     # gsis ids taken (anyone)
     my_ids: List[str] = field(default_factory=list)        # gsis ids on my roster
     pick_no: int = 1
+    roster_known: bool = True   # False when we can't identify which picks are mine
 
     def my_position_counts(self, proj: pd.DataFrame) -> Dict[str, int]:
         mine = proj[proj["player_id"].isin(self.my_ids)]
@@ -41,38 +42,52 @@ class DraftState:
 # --------------------------------------------------------------------------
 # Need model
 # --------------------------------------------------------------------------
+# Sensible bench depth worth carrying at each position, on top of starters +
+# flex capacity. Beyond (starters + flex + this), a position is saturated and
+# extra bodies are near-worthless -> the multiplier is crushed. This is what
+# stops the assistant recommending, e.g., a 3rd QB in a 1-QB league.
+BENCH_ALLOWANCE = {"QB": 1, "RB": 4, "WR": 4, "TE": 1, "K": 0, "DST": 0}
+
+
 def positional_need(league: LeagueSettings, counts: Dict[str, int]) -> Dict[str, float]:
     """Multiplier per position given how many I already roster.
 
-    >1.0 when a starting slot (incl. flex) is still open, tapering below 1.0 as
-    I stack bench depth, and heavily damped once a position is saturated.
+    Tiers:
+      * open starter slot           -> 1.30  (fill lineups first)
+      * fills an open flex/superflex -> 1.10
+      * useful bench depth           -> gentle taper (0.6 -> 0.1)
+      * saturated (>= position cap)  -> 0.05  (effectively "don't draft more")
     """
     roster = league.roster
     flex_pos = SUPERFLEX_POSITIONS if league.superflex() else FLEX_POSITIONS
     starters = roster.starters()
     flex_total = roster.FLEX + roster.SUPERFLEX
 
+    # Flex slots already consumed by surplus bodies at flex-eligible positions.
+    flex_surplus = sum(max(counts.get(p, 0) - starters.get(p, 0), 0) for p in flex_pos)
+    flex_open = max(flex_total - flex_surplus, 0)
+
     need = {}
-    # Remaining dedicated starter slots.
     for pos in ("QB", "RB", "WR", "TE", "K", "DST"):
         have = counts.get(pos, 0)
         dedicated = starters.get(pos, 0)
         open_starter = max(dedicated - have, 0)
+        flex_eligible = pos in flex_pos and flex_total > 0
+
+        # Maximum useful number of this position to roster.
+        cap = dedicated + BENCH_ALLOWANCE.get(pos, 0)
+        if flex_eligible:
+            cap += flex_total
 
         if open_starter > 0:
-            mult = 1.35
+            mult = 1.30
+        elif flex_eligible and flex_open > 0:
+            mult = 1.10
+        elif have >= cap:
+            mult = 0.05
         else:
-            # Could this position still fill a flex slot?
-            flex_eligible = pos in flex_pos and flex_total > 0
-            # crude flex fill check: extra bodies beyond dedicated across flex-eligible
-            extra_flex_bodies = sum(max(counts.get(p, 0) - starters.get(p, 0), 0)
-                                    for p in flex_pos)
-            if flex_eligible and extra_flex_bodies < flex_total:
-                mult = 1.1
-            else:
-                # depth: taper by how deep we already are at the position
-                depth = have - dedicated
-                mult = max(0.85 - 0.2 * depth, 0.2)
+            over = have - dedicated          # bodies beyond dedicated starters
+            mult = max(0.6 - 0.2 * over, 0.1)
         need[pos] = mult
     return need
 
@@ -102,21 +117,21 @@ class DraftAssistant:
         need = positional_need(self.league, counts)
         avail["need_mult"] = avail["position"].map(need).fillna(1.0)
 
-        # Value floor so elite players aren't zeroed out when VORP <= 0.
-        vorp = avail["vorp"].clip(lower=0)
-        # small tiebreaker by raw projection to rank within replacement level
-        base_value = vorp + 0.05 * avail["proj_points_adj"]
-        avail["score"] = base_value * avail["need_mult"]
+        # Score in cross-position VORP space (comparable QB-to-RB). We do NOT add
+        # a raw-points term here: that would systematically favour high-scoring
+        # positions (QBs) regardless of scarcity. Below-replacement players get
+        # base 0 and are ordered by their raw VORP as a tiebreaker.
+        avail["score"] = avail["vorp"].clip(lower=0) * avail["need_mult"]
 
-        avail = avail.sort_values("score", ascending=False)
+        avail = avail.sort_values(["score", "vorp"], ascending=False)
         avail["reason"] = avail.apply(lambda r: self._why(r, counts), axis=1)
         return Recommendation(board=avail)
 
     def _why(self, row: pd.Series, counts: Dict[str, int]) -> str:
         pos = row["position"]
         have = counts.get(pos, 0)
-        need_txt = {1.35: "starter need", 1.1: "flex depth"}.get(
-            round(row["need_mult"], 2), "depth/bench")
+        need_txt = {1.30: "starter need", 1.10: "flex depth",
+                    0.05: "SATURATED"}.get(round(row["need_mult"], 2), "depth/bench")
         scarce = int(row.get("pos_above_replacement", 0))
         st = row.get("status", "Healthy")
         st_txt = "" if st == "Healthy" else f", {st}"
@@ -154,9 +169,9 @@ class SleeperDraftSync:
         return gsis or None
 
     def pull_state(self, draft_id: str, league: LeagueSettings,
-                   my_slot: Optional[int] = None) -> DraftState:
+                   my_slot: Optional[int] = None,
+                   my_user_id: Optional[str] = None) -> DraftState:
         picks = self.sleeper.draft_picks(draft_id, live=True)
-        draft = self.sleeper.draft(draft_id, live=True)
         sleeper_players = self.sleeper.players()
 
         drafted_ids: Set[str] = set()
@@ -166,12 +181,18 @@ class SleeperDraftSync:
             if not gsis:
                 continue
             drafted_ids.add(gsis)
+            # A pick is "mine" if it matches my draft slot OR my user id.
+            mine = False
             if my_slot is not None and int(p.get("draft_slot", -1)) == int(my_slot):
+                mine = True
+            if my_user_id is not None and str(p.get("picked_by")) == str(my_user_id):
+                mine = True
+            if mine:
                 my_ids.append(gsis)
 
-        next_pick = len(picks) + 1
-        return DraftState(league=league, drafted_ids=drafted_ids,
-                          my_ids=my_ids, pick_no=next_pick)
+        return DraftState(league=league, drafted_ids=drafted_ids, my_ids=my_ids,
+                          pick_no=len(picks) + 1,
+                          roster_known=(my_slot is not None or my_user_id is not None))
 
     @staticmethod
     def infer_slot(draft: dict, user_id: str) -> Optional[int]:
