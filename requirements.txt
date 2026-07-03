@@ -1,0 +1,8 @@
+nflreadpy>=0.4
+pandas>=2.0
+numpy>=1.26
+scipy>=1.11
+scikit-learn>=1.3
+pyarrow>=14
+requests>=2.31
+rich>=13
